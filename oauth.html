@@ -1,0 +1,47 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Obsidian-Sync - Conexão</title>
+<style>
+  body { font-family: sans-serif; max-width: 600px; margin: 2em auto; padding: 0 1em; line-height: 1.5; text-align: center; }
+  .btn { display: inline-block; margin: 0.4em; padding: 0.8em 1.4em; border-radius: 8px; border: 0;
+         font-size: 1.05em; text-decoration: none; cursor: pointer; background: #7c3aed; color: #fff; }
+  .btn.sec { background: #e5e7eb; color: #111; }
+  code { display: block; word-break: break-all; padding: 0.8em; margin: 1em 0; background: #f3f4f6; border-radius: 8px; user-select: all; }
+  .err { color: #b91c1c; }
+</style>
+</head>
+<body>
+<h1>Obsidian-Sync</h1>
+<div id="out"><p>Carregando…</p></div>
+<script>
+(function () {
+  var q = new URLSearchParams(location.search);
+  var out = document.getElementById('out');
+  var code = q.get('code'), state = q.get('state') || '', error = q.get('error');
+  if (error) {
+    out.innerHTML = '<p class="err">A autorização não foi concluída: ' + error.replace(/[<>&]/g, '') + '</p>'
+      + '<p>Volte ao Obsidian e toque em "Conectar" de novo.</p>';
+    return;
+  }
+  if (!code) { out.innerHTML = '<p>Esta página é usada apenas durante a conexão do plugin ao Google Drive.</p>'; return; }
+  var link = 'obsidian://gdrive-sync-auth?code=' + encodeURIComponent(code) + '&state=' + encodeURIComponent(state);
+  out.innerHTML = '<p>✔ Autorização concedida.</p>'
+    + '<a class="btn" id="back">Voltar ao Obsidian</a>'
+    + '<p>Se o botão não funcionar, copie o código abaixo e cole na janela do plugin:</p>'
+    + '<code id="code"></code>'
+    + '<button class="btn sec" id="copy">Copiar código</button>';
+  document.getElementById('back').href = link;
+  document.getElementById('code').textContent = code;
+  document.getElementById('copy').onclick = function () {
+    navigator.clipboard.writeText(code).then(function () { document.getElementById('copy').textContent = 'Copiado ✔'; });
+  };
+  // Limpa o código da barra de endereço/histórico
+  history.replaceState(null, '', location.pathname);
+})();
+</script>
+</body>
+</html>

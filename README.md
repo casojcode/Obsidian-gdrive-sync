@@ -2,7 +2,8 @@
 
 Sincroniza o seu cofre do Obsidian com uma pasta do Google Drive, nos dois sentidos, no **computador, Android e iPhone/iPad**.
 
-- Sincroniza ao abrir o Obsidian, a cada X minutos e pelo botão 🔄 da barra lateral (ou pelo comando "Sincronizar agora")
+- Sincroniza ao abrir o Obsidian, **ao voltar para o app**, **~20 s depois de você parar de editar**, a cada X minutos e pelo botão 🔄 (ou comando "Sincronizar agora")
+- Ao sair do app com edições pendentes, envia na hora, antes de o sistema "congelar" o Obsidian
 - Se você editou o mesmo arquivo em dois aparelhos, **nada se perde**: a versão do Drive fica no arquivo original e a sua vira `nota (conflito AAAA-MM-DD HHMM).md`
 - Arquivos apagados vão para a lixeira (do Obsidian ou do Drive), não são excluídos para sempre
 - Trava de segurança: se uma sincronização fosse apagar mais da metade dos arquivos, ela para e avisa
@@ -24,11 +25,11 @@ Sincroniza o seu cofre do Obsidian com uma pasta do Google Drive, nos dois senti
 | Modo no plugin | Tipo de cliente | Quando usar |
 |---|---|---|
 | **Por código** (recomendado) | **TVs e dispositivos de entrada limitada** | Você começa do zero ou a partir do cofre do computador. Conecta direto em cada aparelho. |
-| **Acesso total** | **App para computador** | Suas notas **já estão** numa pasta do Drive e você quer usar essa pasta. |
+| **Acesso total** | **Aplicativo da Web** — em "URIs de redirecionamento autorizados" adicione `https://casojcode.github.io/Obsidian-gdrive-sync/oauth.html` | Suas notas **já estão** numa pasta do Drive e você quer usar essa pasta. Também conecta direto no tablet/celular. |
 
 5. Copie o **ID do cliente** e a **chave secreta do cliente**.
 
-> Por que dois modos? O Google só permite a conexão por código com acesso restrito: o plugin enxerga apenas os arquivos que ele mesmo enviou. Para ler uma pasta que já existe no Drive é preciso acesso total, e essa conexão só pode ser feita no computador. Depois você leva a conexão para o celular com "Exportar/Importar".
+> Por que dois modos? O Google só permite a conexão por código com acesso restrito: o plugin enxerga apenas os arquivos que ele mesmo enviou. Para ler uma pasta que já existe no Drive é preciso acesso total, que usa uma página de retorno (`oauth.html`, publicada no GitHub Pages deste repositório).
 
 ---
 
@@ -58,10 +59,15 @@ O app Arquivos não mostra a pasta `.obsidian`. O caminho mais simples é o plug
 4. No **celular**: crie um cofre **vazio**, instale o plugin e conecte da mesma forma (ou use **Importar configuração**). Sincronize e as notas descem.
 
 ### Modo "Acesso total" (pasta que já existe no Drive)
-1. No computador: escolha o modo **Acesso total**, cole as credenciais e clique em **Conectar** (abre o navegador).
-2. Em **ID da pasta**, cole o link da pasta do Drive (ex.: `https://drive.google.com/drive/folders/1AbC...`).
-3. Sincronize.
-4. Clique em **Copiar configuração**, mande o texto para o celular (por e-mail para você mesmo, por exemplo), e no celular use **Importar**.
+1. Em qualquer aparelho: escolha o modo **Acesso total**, cole o Client ID e o Secret e toque em **Conectar**.
+2. O Google abre no navegador. Autorize (se aparecer "O Google não verificou este app": **Avançado → Acessar**).
+3. Na página final, toque em **Voltar ao Obsidian**. Se não voltar sozinho, copie o código e cole na janela do plugin.
+4. Em **ID da pasta**, cole o link da pasta do Drive (ex.: `https://drive.google.com/drive/folders/1AbC...`).
+5. Sincronize. Nos outros aparelhos, repita ou use **Copiar configuração → Importar**.
+
+**Se no computador o cofre já é sincronizado pelo app "Google Drive para computador"**, não ative este plugin no computador: o próprio Drive cuida dele. Use o plugin só no tablet e no celular, apontando para a mesma pasta. Dois sincronizadores no mesmo cofre geram duplicatas.
+
+**No tablet/celular, comece com um cofre vazio** para que a primeira sincronização apenas baixe as notas.
 
 > ⚠️ O texto exportado (`GDS1:...`) dá acesso ao seu Drive. Não compartilhe e apague a mensagem depois de importar.
 

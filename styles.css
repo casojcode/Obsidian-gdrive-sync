@@ -24,3 +24,4 @@
   border-radius: 6px;
   background: var(--background-secondary);
 }
+.gds-modal .gds-input { width: 100%; margin-top: 0.5em; font-family: var(--font-monospace); }

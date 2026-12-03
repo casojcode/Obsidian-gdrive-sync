@@ -27,7 +27,9 @@ const FILE_FIELDS = 'id,name,mimeType,md5Checksum,modifiedTime,size,parents';
 const DEFAULT_SETTINGS = {
   clientId: '',
   clientSecret: '',
-  authMode: 'device', // 'device' (qualquer dispositivo) | 'full' (desktop, acesso total)
+  authMode: 'device', // 'device' (só arquivos do plugin) | 'web' (acesso total, pasta existente)
+  redirectUri: 'https://casojcode.github.io/Obsidian-gdrive-sync/oauth.html',
+  pendingAuth: null, // { verifier, state } — sobrevive se o app for fechado durante a autorização
   refreshToken: '',
   accessToken: '',
   tokenExpiry: 0,
@@ -35,6 +37,8 @@ const DEFAULT_SETTINGS = {
   remoteFolderId: '',
   autoSyncMinutes: 5,
   syncOnStartup: true,
+  syncOnResume: true, // sincroniza quando o Obsidian volta para a tela
+  syncAfterEditSeconds: 20, // envia alterações X segundos depois de parar de editar (0 desativa)
   excludes: '.trash/\n',
   syncState: {}, // caminho -> { id, md5, mtime, size }
   lastSync: 0,
@@ -82,6 +86,18 @@ function concatBytes(parts) {
   let off = 0;
   for (const p of parts) { out.set(new Uint8Array(p), off); off += p.byteLength; }
   return out.buffer;
+}
+
+function b64url(bytes) {
+  let s = '';
+  for (const b of bytes) s += String.fromCharCode(b);
+  return btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+async function makePkce() {
+  const verifier = b64url(crypto.getRandomValues(new Uint8Array(32)));
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(verifier));
+  return { verifier, challenge: b64url(new Uint8Array(digest)) };
 }
 
 function stamp() {
@@ -294,6 +310,28 @@ class DeviceCodeModal extends Modal {
   }
 }
 
+class WebCodeModal extends Modal {
+  constructor(app, url, onSubmit) { super(app); this.url = url; this.onSubmit = onSubmit; }
+
+  onOpen() {
+    const { contentEl } = this;
+    contentEl.addClass('gds-modal');
+    contentEl.createEl('h2', { text: 'Conectar ao Google Drive (acesso total)' });
+    contentEl.createEl('p', { text: '1. Toque em "Abrir Google", entre na sua conta e autorize. '
+      + 'Se aparecer "O Google não verificou este app", toque em Avançado → Acessar.' });
+    contentEl.createEl('p', { text: '2. Na página final, toque em "Voltar ao Obsidian". Se não funcionar, '
+      + 'copie o código mostrado (ou o endereço inteiro da página) e cole abaixo.' });
+    const input = contentEl.createEl('input', { type: 'text', cls: 'gds-input', attr: { placeholder: 'Cole o código aqui' } });
+    const row = contentEl.createDiv({ cls: 'gds-buttons' });
+    row.createEl('button', { text: 'Abrir Google' }).onclick = () => window.open(this.url);
+    const ok = row.createEl('button', { text: 'Concluir', cls: 'mod-cta' });
+    ok.onclick = async () => { ok.disabled = true; const done = await this.onSubmit(input.value); if (!done) ok.disabled = false; };
+    window.open(this.url);
+  }
+
+  onClose() { this.contentEl.empty(); }
+}
+
 class ConfirmModal extends Modal {
   constructor(app, title, message, onYes) { super(app); this.t = title; this.m = message; this.onYes = onYes; }
   onOpen() {
@@ -333,18 +371,67 @@ module.exports = class GDriveSyncPlugin extends Plugin {
     this.addSettingTab(new GDriveSettingTab(this.app, this));
     this.setupAutoSync();
 
+    // Retorno da página de autorização: obsidian://gdrive-sync-auth?code=...&state=...
+    this.registerObsidianProtocolHandler('gdrive-sync-auth', (params) => {
+      if (params.error) { new Notice(`Autorização negada: ${params.error}`); return; }
+      this.finishWebAuth(params.code || '', params.state);
+    });
+
     this.app.workspace.onLayoutReady(() => {
+      this.registerSyncTriggers();
       if (this.settings.syncOnStartup && this.settings.refreshToken) {
         setTimeout(() => this.sync({ manual: false }), 3000);
       }
     });
   }
 
-  onunload() { if (this.autoTimer) window.clearInterval(this.autoTimer); }
+  onunload() {
+    if (this.autoTimer) window.clearInterval(this.autoTimer);
+    if (this.editTimer) window.clearTimeout(this.editTimer);
+  }
 
   async loadSettings() {
     this.settings = Object.assign({}, DEFAULT_SETTINGS, await this.loadData());
     if (!this.settings.syncState) this.settings.syncState = {};
+    if (this.settings.authMode === 'full') this.settings.authMode = 'web';
+  }
+
+  /** Sincroniza ao voltar para o app e alguns segundos depois de cada edição. */
+  registerSyncTriggers() {
+    this.touched = new Set(); // caminhos alterados pela própria sincronização
+    this.lastSyncAttempt = this.lastSyncAttempt || 0;
+    const onChange = (file, oldPath) => {
+      if (!this.settings.refreshToken || !file) return;
+      const paths = [file.path, oldPath].filter(Boolean);
+      if (paths.every((p) => this.isExcluded(p))) return;
+      if (this.syncing) {
+        if (paths.some((p) => !this.touched.has(p))) this.rerun = true; // edição do usuário durante a sincronização
+        return;
+      }
+      this.scheduleEditSync();
+    };
+    this.registerEvent(this.app.vault.on('modify', (f) => onChange(f)));
+    this.registerEvent(this.app.vault.on('create', (f) => onChange(f)));
+    this.registerEvent(this.app.vault.on('delete', (f) => onChange(f)));
+    this.registerEvent(this.app.vault.on('rename', (f, old) => onChange(f, old)));
+
+    this.registerDomEvent(document, 'visibilitychange', () => {
+      if (!this.settings.refreshToken) return;
+      if (document.visibilityState === 'visible') {
+        if (this.settings.syncOnResume && Date.now() - this.lastSyncAttempt > 30000) this.sync({ manual: false });
+      } else if (this.editTimer) {
+        // Saindo do app com edições pendentes: envia agora, antes de o sistema congelar o Obsidian.
+        window.clearTimeout(this.editTimer); this.editTimer = null;
+        this.sync({ manual: false });
+      }
+    });
+  }
+
+  scheduleEditSync() {
+    const sec = Number(this.settings.syncAfterEditSeconds);
+    if (!(sec > 0)) return;
+    if (this.editTimer) window.clearTimeout(this.editTimer);
+    this.editTimer = window.setTimeout(() => { this.editTimer = null; this.sync({ manual: false }); }, sec * 1000);
   }
 
   async saveSettings() { await this.saveData(this.settings); }
@@ -435,64 +522,61 @@ module.exports = class GDriveSyncPlugin extends Plugin {
   }
 
   /** Fluxo de app de computador (loopback): acesso total ao Drive, permite usar pasta existente. */
-  async connectDesktopFull() {
-    if (!Platform.isDesktopApp) {
-      new Notice('Este modo só funciona no computador. No celular, use "Importar configuração".', 8000);
-      return;
-    }
+  /** Fluxo web (cliente "Aplicativo da Web"): acesso total ao Drive, funciona no computador, tablet e celular. */
+  async connectWeb() {
     if (!this.checkClient()) return;
     const s = this.settings;
-    const http = require('http');
-    const crypto = require('crypto');
-    const b64url = (buf) => buf.toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
-    const verifier = b64url(crypto.randomBytes(32));
-    const challenge = b64url(crypto.createHash('sha256').update(verifier).digest());
-    const state = b64url(crypto.randomBytes(16));
+    if (!s.redirectUri) { new Notice('Preencha o "Endereço de retorno" nas configurações.'); return; }
+    const { verifier, challenge } = await makePkce();
+    const state = b64url(crypto.getRandomValues(new Uint8Array(16)));
+    s.pendingAuth = { verifier, state };
+    await this.saveSettings();
+    const url = `${AUTH_URL}?${form({
+      client_id: s.clientId, redirect_uri: s.redirectUri, response_type: 'code', scope: SCOPE_FULL,
+      access_type: 'offline', prompt: 'consent', state,
+      code_challenge: challenge, code_challenge_method: 'S256',
+    })}`;
+    if (this.authModal) this.authModal.close();
+    this.authModal = new WebCodeModal(this.app, url, (text) => this.finishWebAuth(text));
+    this.authModal.open();
+  }
 
-    let server;
-    try {
-      const { code, redirectUri } = await new Promise((resolve, reject) => {
-        const timer = setTimeout(() => reject(new Error('Tempo esgotado aguardando a autorização.')), 5 * 60000);
-        server = http.createServer((req, res) => {
-          const u = new URL(req.url, 'http://127.0.0.1');
-          if (u.pathname !== '/') { res.writeHead(404); res.end(); return; }
-          const ok = u.searchParams.get('code') && u.searchParams.get('state') === state;
-          res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-          res.end(`<html><body style="font-family:sans-serif;text-align:center;padding:3em">
-            <h2>${ok ? 'Pronto! Pode voltar ao Obsidian.' : 'Autorização falhou.'}</h2></body></html>`);
-          clearTimeout(timer);
-          if (ok) resolve({ code: u.searchParams.get('code'), redirectUri: `http://127.0.0.1:${server.address().port}` });
-          else reject(new Error(u.searchParams.get('error') || 'resposta inválida'));
-        });
-        server.on('error', reject);
-        server.listen(0, '127.0.0.1', () => {
-          const redirect = `http://127.0.0.1:${server.address().port}`;
-          const url = `${AUTH_URL}?${form({
-            client_id: s.clientId, redirect_uri: redirect, response_type: 'code', scope: SCOPE_FULL,
-            access_type: 'offline', prompt: 'consent', state,
-            code_challenge: challenge, code_challenge_method: 'S256',
-          })}`;
-          window.open(url);
-          new Notice('Autorize no navegador que foi aberto…', 8000);
-        });
-      });
-      const t = await requestUrl({
-        url: TOKEN_URL, method: 'POST', throw: false, contentType: 'application/x-www-form-urlencoded',
-        body: form({
-          client_id: s.clientId, client_secret: s.clientSecret, code, code_verifier: verifier,
-          redirect_uri: redirectUri, grant_type: 'authorization_code',
-        }),
-      });
-      const j = safeJson(t) || {};
-      if (t.status !== 200) throw new Error(j.error_description || j.error || String(t.status));
-      await this.saveTokens(j);
-      new Notice('Conectado ao Google Drive (acesso total) ✔');
-      this.refreshSettingTab();
-    } catch (e) {
-      new Notice(`Falha na conexão: ${e.message}`, 10000);
-    } finally {
-      if (server) server.close();
+  /** Recebe o código (ou o endereço inteiro da página de retorno) e troca por tokens. */
+  async finishWebAuth(input, stateHint) {
+    const pa = this.settings.pendingAuth;
+    if (!pa) { new Notice('Nenhuma conexão em andamento. Toque em "Conectar" de novo.'); return false; }
+    let code = (input || '').trim();
+    let state = stateHint;
+    const m = code.match(/[?&#]code=([^&#]+)/);
+    if (m) {
+      const sm = code.match(/[?&#]state=([^&#]+)/);
+      state = sm ? decodeURIComponent(sm[1]) : state;
+      code = decodeURIComponent(m[1]);
     }
+    if (!code) { new Notice('Cole o código mostrado na página de retorno.'); return false; }
+    if (state && state !== pa.state) {
+      new Notice('Este código é de uma tentativa anterior. Toque em "Conectar" de novo.', 8000);
+      return false;
+    }
+    const s = this.settings;
+    const t = await requestUrl({
+      url: TOKEN_URL, method: 'POST', throw: false, contentType: 'application/x-www-form-urlencoded',
+      body: form({
+        client_id: s.clientId, client_secret: s.clientSecret, code, code_verifier: pa.verifier,
+        redirect_uri: s.redirectUri, grant_type: 'authorization_code',
+      }),
+    });
+    const j = safeJson(t) || {};
+    if (t.status !== 200 || !j.access_token) {
+      new Notice(`Falha na conexão: ${j.error_description || j.error || t.status}`, 10000);
+      return false;
+    }
+    s.pendingAuth = null;
+    await this.saveTokens(j);
+    if (this.authModal) { this.authModal.close(); this.authModal = null; }
+    new Notice('Conectado ao Google Drive (acesso total) ✔');
+    this.refreshSettingTab();
+    return true;
   }
 
   async disconnect() {
@@ -505,7 +589,7 @@ module.exports = class GDriveSyncPlugin extends Plugin {
     const s = this.settings;
     const payload = {
       clientId: s.clientId, clientSecret: s.clientSecret, refreshToken: s.refreshToken,
-      authMode: s.authMode, remoteFolderName: s.remoteFolderName, remoteFolderId: s.remoteFolderId,
+      authMode: s.authMode, redirectUri: s.redirectUri, remoteFolderName: s.remoteFolderName, remoteFolderId: s.remoteFolderId,
     };
     return 'GDS1:' + btoa(unescape(encodeURIComponent(JSON.stringify(payload))));
   }
@@ -574,6 +658,7 @@ module.exports = class GDriveSyncPlugin extends Plugin {
   }
 
   async writeLocal(p, data) {
+    if (this.touched) this.touched.add(p);
     const f = this.app.vault.getAbstractFileByPath(p);
     if (f instanceof TFile) await this.app.vault.modifyBinary(f, data);
     else { await this.ensureLocalFolder(dirname(p)); await this.app.vault.createBinary(p, data); }
@@ -635,6 +720,7 @@ module.exports = class GDriveSyncPlugin extends Plugin {
         break;
       }
       case 'deleteLocal': {
+        if (this.touched) this.touched.add(p);
         if (this.app.fileManager.trashFile) await this.app.fileManager.trashFile(L);
         else await vault.trash(L, true);
         delete state[p]; stats.delLocal++;
@@ -656,6 +742,7 @@ module.exports = class GDriveSyncPlugin extends Plugin {
         }
         // Conflito: a versão remota fica no caminho original, a local vira uma cópia "(conflito …)".
         const copyPath = this.conflictPath(p);
+        if (this.touched) { this.touched.add(p); this.touched.add(copyPath); }
         await vault.rename(L, copyPath);
         const stat = await this.writeLocal(p, remoteData);
         this.record(p, R, stat);
@@ -674,9 +761,17 @@ module.exports = class GDriveSyncPlugin extends Plugin {
   }
 
   async sync({ manual = false, force = false } = {}) {
-    if (this.syncing) { if (manual) new Notice('Uma sincronização já está em andamento.'); return; }
+    if (this.syncing) {
+      if (manual) new Notice('Uma sincronização já está em andamento.');
+      this.rerun = true;
+      return;
+    }
     if (!this.settings.refreshToken) { if (manual) new Notice('Conecte ao Google Drive nas configurações do plugin.'); return; }
     this.syncing = true;
+    this.rerun = false;
+    this.lastSyncAttempt = Date.now();
+    if (this.touched) this.touched.clear();
+    if (this.editTimer) { window.clearTimeout(this.editTimer); this.editTimer = null; }
     this.setStatus('sincronizando…');
     const stats = { up: 0, down: 0, delLocal: 0, delRemote: 0, conflicts: 0, conflictFiles: [], errors: 0 };
     let progress = manual ? new Notice('Sincronizando com o Google Drive…', 0) : null;
@@ -740,6 +835,7 @@ module.exports = class GDriveSyncPlugin extends Plugin {
       if (progress) progress.hide();
       this.syncing = false;
       this.setStatus();
+      if (this.rerun) { this.rerun = false; window.setTimeout(() => this.sync({ manual: false }), 2000); }
     }
   }
 
@@ -760,7 +856,7 @@ class GDriveSettingTab extends PluginSettingTab {
     containerEl.createEl('h2', { text: 'Google Drive Sync' });
     const status = containerEl.createDiv({ cls: 'gds-status' });
     status.setText(s.refreshToken
-      ? `✔ Conectado (${s.authMode === 'full' ? 'acesso total' : 'acesso só aos arquivos do plugin'})`
+      ? `✔ Conectado (${s.authMode === 'web' ? 'acesso total' : 'acesso só aos arquivos do plugin'})`
         + (s.lastSync ? ` — última sincronização: ${new Date(s.lastSync).toLocaleString()}` : '')
       : '✖ Não conectado');
 
@@ -772,17 +868,23 @@ class GDriveSettingTab extends PluginSettingTab {
       .addText((t) => { t.inputEl.type = 'password'; t.setValue(s.clientSecret)
         .onChange(async (v) => { s.clientSecret = v.trim(); await p.saveSettings(); }); });
     new Setting(containerEl).setName('Modo de acesso')
-      .setDesc('Por código: funciona em qualquer dispositivo, mas o plugin só enxerga os arquivos que ele mesmo enviou. '
-        + 'Acesso total: permite usar uma pasta que já existe no seu Drive; a conexão é feita no computador e depois importada no celular.')
+      .setDesc('Por código: o plugin só enxerga os arquivos que ele mesmo enviou (cliente "TVs e dispositivos de entrada limitada"). '
+        + 'Acesso total: usa uma pasta que já existe no seu Drive (cliente "Aplicativo da Web"). Os dois funcionam no computador, tablet e celular.')
       .addDropdown((d) => d
-        .addOption('device', 'Por código (qualquer dispositivo)')
-        .addOption('full', 'Acesso total (conectar pelo computador)')
+        .addOption('device', 'Por código')
+        .addOption('web', 'Acesso total (pasta existente)')
         .setValue(s.authMode)
         .onChange(async (v) => { s.authMode = v; await p.saveSettings(); this.display(); }));
+    if (s.authMode === 'web') {
+      new Setting(containerEl).setName('Endereço de retorno')
+        .setDesc('Precisa ser idêntico ao "URI de redirecionamento autorizado" cadastrado no cliente do Google Cloud.')
+        .addText((t) => t.setValue(s.redirectUri)
+          .onChange(async (v) => { s.redirectUri = v.trim(); await p.saveSettings(); }));
+    }
 
     new Setting(containerEl).setName(s.refreshToken ? 'Reconectar' : 'Conectar')
       .addButton((b) => b.setButtonText(s.refreshToken ? 'Reconectar' : 'Conectar').setCta()
-        .onClick(() => (s.authMode === 'full' ? p.connectDesktopFull() : p.connectDevice())))
+        .onClick(() => (s.authMode === 'web' ? p.connectWeb() : p.connectDevice())))
       .addButton((b) => b.setButtonText('Desconectar').setDisabled(!s.refreshToken)
         .onClick(async () => { await p.disconnect(); this.display(); }));
 
@@ -792,7 +894,7 @@ class GDriveSettingTab extends PluginSettingTab {
       .addText((t) => t.setValue(s.remoteFolderName)
         .onChange(async (v) => { s.remoteFolderName = v; s.remoteFolderId = ''; s.syncState = {}; await p.saveSettings(); }));
     new Setting(containerEl).setName('ID da pasta (opcional)')
-      .setDesc('Para usar uma pasta existente (modo acesso total): copie o ID da URL do Drive, a parte depois de /folders/.')
+      .setDesc('Para usar uma pasta existente (modo acesso total): cole o link da pasta do Drive (ou só o ID, a parte depois de /folders/).')
       .addText((t) => t.setValue(s.remoteFolderId)
         .onChange(async (v) => {
           const id = v.trim().replace(/^.*\/folders\//, '').replace(/[?#].*$/, '');
@@ -805,6 +907,13 @@ class GDriveSettingTab extends PluginSettingTab {
         .onChange(async (v) => { s.autoSyncMinutes = Math.max(0, Number(v) || 0); await p.saveSettings(); p.setupAutoSync(); }); });
     new Setting(containerEl).setName('Sincronizar ao abrir o Obsidian')
       .addToggle((t) => t.setValue(s.syncOnStartup).onChange(async (v) => { s.syncOnStartup = v; await p.saveSettings(); }));
+    new Setting(containerEl).setName('Sincronizar ao voltar para o Obsidian')
+      .setDesc('Baixa as novidades sempre que o app volta para a tela (ex.: depois de usar outro app no tablet).')
+      .addToggle((t) => t.setValue(s.syncOnResume).onChange(async (v) => { s.syncOnResume = v; await p.saveSettings(); }));
+    new Setting(containerEl).setName('Enviar alterações após editar (segundos)')
+      .setDesc('Sincroniza esse tempo depois que você para de editar. Ao sair do app com edições pendentes, envia na hora. 0 desativa.')
+      .addText((t) => { t.inputEl.type = 'number'; t.setValue(String(s.syncAfterEditSeconds))
+        .onChange(async (v) => { s.syncAfterEditSeconds = Math.max(0, Number(v) || 0); await p.saveSettings(); }); });
     new Setting(containerEl).setName('Ignorar')
       .setDesc('Uma regra por linha: pasta/ , caminho/arquivo.md ou *.ext. A pasta .obsidian é sempre ignorada.')
       .addTextArea((t) => { t.inputEl.rows = 4; t.setValue(s.excludes)
