@@ -1,0 +1,9 @@
+{
+  "id": "gdrive-sync-pessoal",
+  "name": "Google Drive Sync (pessoal)",
+  "version": "1.0.0",
+  "minAppVersion": "1.4.0",
+  "description": "Sincroniza o cofre com uma pasta do Google Drive em qualquer dispositivo (computador, Android e iOS).",
+  "author": "Carlos Augusto",
+  "isDesktopOnly": false
+}
