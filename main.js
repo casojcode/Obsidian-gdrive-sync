@@ -22,6 +22,7 @@ const FOLDER_MIME = 'application/vnd.google-apps.folder';
 const SCOPE_APP = 'https://www.googleapis.com/auth/drive.file';
 const SCOPE_FULL = 'https://www.googleapis.com/auth/drive';
 const SIMPLE_UPLOAD_LIMIT = 5 * 1024 * 1024; // acima disso usa upload resumível
+const DIAG_FILE = '_gdrive-diagnostico.md';
 const FILE_FIELDS = 'id,name,mimeType,md5Checksum,modifiedTime,size,parents';
 
 const DEFAULT_SETTINGS = {
@@ -186,43 +187,59 @@ class DriveClient {
     return r.json.id;
   }
 
-  /** Lista recursivamente a árvore sob rootId. Retorna { files: Map(path->meta), folders: Map(path->id), skipped } */
+  /** Lista recursivamente a árvore sob rootId.
+   *  Retorna { files: Map(path->meta), folders: Map(path->id), skipped: [{path, reason}], requests } */
   async listTree(rootId) {
     const files = new Map();
     const folders = new Map([['', rootId]]);
     const pathOf = new Map([[rootId, '']]);
+    const skipped = [];
     let queue = [rootId];
-    let skipped = 0;
+    let requests = 0;
+    const fields = `nextPageToken,files(${FILE_FIELDS},shortcutDetails)`;
+    const addFolder = (p, id) => {
+      if (folders.has(p) || pathOf.has(id)) return false; // duplicada ou ciclo de atalhos
+      folders.set(p, id); pathOf.set(id, p); return true;
+    };
     while (queue.length) {
       const batch = queue.splice(0, 30);
       const next = [];
       const q = `(${batch.map((id) => `'${id}' in parents`).join(' or ')}) and trashed=false`;
       let pageToken = '';
       do {
-        const url = `${API}/files?q=${encodeURIComponent(q)}&pageSize=1000&fields=${encodeURIComponent(`nextPageToken,files(${FILE_FIELDS})`)}`
+        const url = `${API}/files?q=${encodeURIComponent(q)}&pageSize=1000&fields=${encodeURIComponent(fields)}`
           + `&supportsAllDrives=true&includeItemsFromAllDrives=true${pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : ''}`;
         const r = await this.req({ url });
+        requests++;
         for (const f of r.json.files || []) {
-          const parent = (f.parents || []).find((p) => pathOf.has(p));
+          const parent = (f.parents || []).find((id) => pathOf.has(id));
           if (parent === undefined) continue;
-          if (f.name.includes('/')) { skipped++; continue; } // nome inválido como caminho local
           const p = joinPath(pathOf.get(parent), f.name);
+          if (f.name.includes('/')) { skipped.push({ path: p, reason: 'nome com "/"' }); continue; }
           if (f.mimeType === FOLDER_MIME) {
-            if (folders.has(p)) continue; // pasta duplicada: ignora a segunda
-            folders.set(p, f.id); pathOf.set(f.id, p); next.push(f.id);
+            if (addFolder(p, f.id)) next.push(f.id);
+            else skipped.push({ path: p + '/', reason: 'pasta duplicada' });
+          } else if (f.mimeType === 'application/vnd.google-apps.shortcut') {
+            const sd = f.shortcutDetails || {};
+            if (sd.targetMimeType === FOLDER_MIME && sd.targetId) {
+              if (addFolder(p, sd.targetId)) next.push(sd.targetId);
+              else skipped.push({ path: p + '/', reason: 'atalho de pasta duplicado' });
+            } else {
+              skipped.push({ path: p, reason: `atalho de arquivo (${sd.targetMimeType || '?'})` });
+            }
           } else if (f.mimeType.startsWith('application/vnd.google-apps.')) {
-            skipped++; // Google Docs/Planilhas nativos não têm conteúdo binário
+            skipped.push({ path: p, reason: `arquivo nativo do Google (${f.mimeType.split('.').pop()})` });
           } else {
             const prev = files.get(p);
             if (!prev || (f.modifiedTime > prev.modifiedTime)) files.set(p, f);
-            if (prev) skipped++;
+            if (prev) skipped.push({ path: p, reason: 'nome duplicado na mesma pasta' });
           }
         }
         pageToken = r.json.nextPageToken || '';
       } while (pageToken);
       queue = queue.concat(next);
     }
-    return { files, folders, skipped };
+    return { files, folders, skipped, requests };
   }
 
   async download(id) {
@@ -367,6 +384,9 @@ module.exports = class GDriveSyncPlugin extends Plugin {
         'Isso aplica todas as exclusões detectadas, mesmo que sejam muitas. Continue só se tiver certeza de que as exclusões são intencionais.',
         () => this.sync({ manual: true, force: true })).open(),
     });
+
+    this.addCommand({ id: 'diagnostics', name: 'Gerar relatório de diagnóstico', callback: () => this.diagnose() });
+    this.lastErrors = [];
 
     this.addSettingTab(new GDriveSettingTab(this.app, this));
     this.setupAutoSync();
@@ -609,7 +629,7 @@ module.exports = class GDriveSyncPlugin extends Plugin {
   }
 
   isExcluded(p) {
-    if (p.startsWith('.obsidian/') || p === '.obsidian') return true;
+    if (p.startsWith('.obsidian/') || p === '.obsidian' || p === DIAG_FILE) return true;
     for (const pat of this.excludePatterns()) {
       if (pat.startsWith('*.')) { if (p.toLowerCase().endsWith(pat.slice(1).toLowerCase())) return true; continue; }
       const clean = pat.replace(/\/+$/, '');
@@ -760,6 +780,45 @@ module.exports = class GDriveSyncPlugin extends Plugin {
     }
   }
 
+  /** Gera uma nota com o que o plugin enxerga no Drive e no cofre, sem alterar nada. */
+  async diagnose() {
+    const n = new Notice('Gerando diagnóstico…', 0);
+    const s = this.settings;
+    const L = [`# Diagnóstico Google Drive Sync`, '', `- Data: ${new Date().toLocaleString()}`,
+      `- Versão do plugin: ${this.manifest ? this.manifest.version : '?'}`,
+      `- Plataforma: ${Platform.isMobile ? 'celular/tablet' : 'computador'}`,
+      `- Modo: ${s.authMode}`, `- ID da pasta: ${s.remoteFolderId || '(vazio)'}`,
+      `- Arquivos no histórico de sincronização: ${Object.keys(s.syncState).length}`];
+    try {
+      const token = await this.drive.getToken();
+      const ti = await requestUrl({ url: `https://oauth2.googleapis.com/tokeninfo?access_token=${token}`, throw: false });
+      L.push(`- Permissões concedidas: ${(safeJson(ti) || {}).scope || ti.status}`);
+      const rootId = await this.ensureRoot();
+      const meta = await this.drive.getMeta(rootId);
+      L.push(`- Pasta remota: "${meta.name}"`);
+      const { files, folders, skipped, requests } = await this.drive.listTree(rootId);
+      L.push('', `## No Drive`, `- ${folders.size - 1} subpasta(s), ${files.size} arquivo(s), ${skipped.length} ignorado(s), ${requests} consulta(s)`, '');
+      L.push('### Pastas');
+      for (const p of [...folders.keys()].filter(Boolean).slice(0, 80)) L.push(`- ${p}/`);
+      if (skipped.length) { L.push('', '### Ignorados'); for (const k of skipped.slice(0, 50)) L.push(`- ${k.path} — ${k.reason}`); }
+      const local = this.app.vault.getFiles().filter((f) => !this.isExcluded(f.path));
+      L.push('', `## No cofre`, `- ${local.length} arquivo(s)`);
+      const notHere = [...files.keys()].filter((p) => !this.isExcluded(p) && !this.app.vault.getAbstractFileByPath(p));
+      L.push(`- No Drive mas não no cofre: ${notHere.length}`);
+      for (const p of notHere.slice(0, 20)) L.push(`  - ${p}`);
+    } catch (e) {
+      L.push('', `**Erro ao consultar o Drive:** ${e.message}`);
+    }
+    L.push('', '## Erros da última sincronização');
+    if (this.lastErrors.length) for (const e of this.lastErrors.slice(0, 30)) L.push(`- ${e}`); else L.push('- nenhum');
+    const text = L.join('\n');
+    const f = this.app.vault.getAbstractFileByPath(DIAG_FILE);
+    if (f instanceof TFile) await this.app.vault.modify(f, text); else await this.app.vault.create(DIAG_FILE, text);
+    n.hide();
+    const file = this.app.vault.getAbstractFileByPath(DIAG_FILE);
+    if (file instanceof TFile) await this.app.workspace.getLeaf(true).openFile(file);
+  }
+
   async sync({ manual = false, force = false } = {}) {
     if (this.syncing) {
       if (manual) new Notice('Uma sincronização já está em andamento.');
@@ -769,6 +828,7 @@ module.exports = class GDriveSyncPlugin extends Plugin {
     if (!this.settings.refreshToken) { if (manual) new Notice('Conecte ao Google Drive nas configurações do plugin.'); return; }
     this.syncing = true;
     this.rerun = false;
+    this.lastErrors = [];
     this.lastSyncAttempt = Date.now();
     if (this.touched) this.touched.clear();
     if (this.editTimer) { window.clearTimeout(this.editTimer); this.editTimer = null; }
@@ -807,6 +867,7 @@ module.exports = class GDriveSyncPlugin extends Plugin {
       for (const a of plan) {
         try { await this.execute(a, stats); } catch (e) {
           stats.errors++; console.error(`[gdrive-sync] ${a.type} ${a.p}:`, e);
+          this.lastErrors.push(`${a.type} ${a.p}: ${e.message}`);
         }
         done++;
         if (progress && plan.length > 5) progress.setMessage(`Sincronizando com o Google Drive… ${done}/${plan.length}`);
@@ -830,6 +891,7 @@ module.exports = class GDriveSyncPlugin extends Plugin {
       }
     } catch (e) {
       console.error('[gdrive-sync]', e);
+      this.lastErrors.push(`geral: ${e.message}`);
       new Notice(`Erro na sincronização: ${e.message}`, 10000);
     } finally {
       if (progress) progress.hide();
@@ -935,6 +997,9 @@ class GDriveSettingTab extends PluginSettingTab {
       }));
 
     containerEl.createEl('h3', { text: 'Avançado' });
+    new Setting(containerEl).setName('Relatório de diagnóstico')
+      .setDesc('Cria a nota _gdrive-diagnostico.md mostrando o que o plugin encontra no Drive. Não altera nada.')
+      .addButton((b) => b.setButtonText('Gerar relatório').onClick(() => p.diagnose()));
     new Setting(containerEl).setName('Reiniciar estado de sincronização')
       .setDesc('Esquece o histórico. Na próxima sincronização os arquivos dos dois lados são comparados de novo; nada é apagado.')
       .addButton((b) => b.setButtonText('Reiniciar').setWarning().onClick(async () => {
